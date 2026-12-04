@@ -18,37 +18,33 @@ order: 6
 draft: false
 ---
 
-immune.fit is a free web app for athletes living with autoimmune and chronic
-conditions. The goal is what I call the active-life sweet spot: training enough
-to get stronger without setting off a flare. It brings symptoms, energy,
-medications and activity into one place and lines them up against what your
-wearables already know.
+immune.fit is a free web app that helps athletes with autoimmune and chronic
+conditions train enough to get stronger without setting off a flare. I built it
+around my own experience with ankylosing spondylitis (AS), a form of spinal
+arthritis. After my diagnosis, doctors told me I would never run again, and I
+believed them for three years. Through conversations with hundreds of other AS
+patients, and by tracking what actually moved my symptoms, I learned how and when
+to train. These days I'm back on the road bike, rowing, and even running up to
+five miles a day.
 
-It runs on two streams of data. The first is what you tell it: a quick check-in
-by voice or text, symptom severity on a 0–10 scale, energy, medications, and how
-hard a workout felt. The second is what your devices already record: sleep
-stages, resting heart rate, HRV, steps and workouts from Apple Health, Garmin,
-Oura and Whoop, synced through my own instance of Open Wearables, an open-source
-health-data API.
+The app brings together two kinds of data that usually live apart. Users log
+symptoms, energy, medications, and how hard a workout felt in a quick check-in by
+voice or text. Their devices fill in sleep, resting heart rate, HRV, steps, and
+workouts from Apple Health, Garmin, Oura, and Whoop. I sync those through my own
+instance of Open Wearables, an open-source health-data API, so users can see how
+they felt next to what their bodies were doing.
 
-The hard part is getting four devices to agree. A first sync can send hundreds
-of updates a minute, so each one is verified and folded into a single pending
-sync per person, which a background job works through. A daily catch-up covers
-anything a dropped update missed. Each reading is filed under the day it happened
-in your own time zone and de-duplicated: a nightly summary beats an all-day
-average, and when two devices report the same metric, a set preference order
-picks one so nothing double-counts.
+Getting four devices to agree took most of the engineering. A first sync can send
+hundreds of updates a minute, so the app verifies each one and folds it into a
+single pending sync per person for a background job to work through, with a daily
+catch-up for anything that slipped. Every reading is filed under the day it
+happened in the user's own time zone. When two devices report the same metric, a
+set preference order picks one so nothing counts twice, and a nightly summary wins
+over an all-day average.
 
-The check-in is a conversation. The companion runs on Claude, with Deepgram
-handling speech in and out, so voice mode works hands-free. Before it replies, it
-reads a short summary of your past seven days: symptoms, energy, activity,
-medications, and a few device metrics like HRV and sleep score. It asks one
-question at a time and keeps answers to a few sentences. It doesn't give medical
-advice, and it points to 911 or 988 when it should.
-
-It's also personal. After I came down with spinal arthritis, doctors told me I
-would never run again. I believed them for three years. But through
-conversations with, and data from, hundreds of other AS patients, and by tracking
-what actually moved my symptoms, I learned how and when to train to stay strong
-and get more done. These days I'm back on the road bike, rowing, and even running
-up to five miles a day.
+The check-in replaces rigid symptom checklists with a conversation. The companion
+runs on Claude, with Deepgram handling speech so voice mode works hands-free.
+Before it replies, it reads a summary of the user's last seven days, including
+symptoms, energy, activity, medications, and device metrics like HRV and sleep
+score. It asks one question at a time, keeps its answers short, and stays out of
+medical advice, pointing users to 911 or 988 when they need more help.
