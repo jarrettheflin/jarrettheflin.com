@@ -46,10 +46,6 @@ medications, and a few device metrics like HRV and sleep score. It asks one
 question at a time and keeps answers to a few sentences. It doesn't give medical
 advice, and it points to 911 or 988 when it should.
 
-To check the architecture from the outside, I had Devin read the codebase and
-write a wiki: 29 pages with diagrams, from the sync queue to voice mode.
-[Read the immune.fit wiki](https://github.com/jarrettheflin/immune-fit-Devin-Wiki).
-
 It's also personal. After I came down with spinal arthritis, doctors told me I
 would never run again. I believed them for three years. But through
 conversations with, and data from, hundreds of other AS patients, and by tracking
