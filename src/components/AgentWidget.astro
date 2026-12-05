@@ -269,6 +269,14 @@ import { GREETING } from '../lib/agent-prompt';
 			setBusy(true);
 
 			const pending = addBubble('agent', '…');
+			/** The reply as it streams in; the "…" stays until the first word. */
+			let reply = '';
+			let streamError = '';
+			let finished = false;
+
+			/* Streamed text updates the live region token by token; aria-busy
+			   asks screen readers to hold off until the reply is complete. */
+			log.setAttribute('aria-busy', 'true');
 
 			try {
 				const response = await fetch('/api/agent', {
@@ -277,11 +285,11 @@ import { GREETING } from '../lib/agent-prompt';
 					body: JSON.stringify({ messages: history }),
 				});
 
-				const data = await response.json().catch(() => ({}));
-
-				if (!response.ok) {
+				if (!response.ok || !response.body) {
+					// Errors before streaming are still JSON with a real status.
 					// Surface the server's message when it gave one — a chat UI
 					// that fails silently is worse than no chat UI.
+					const data = await response.json().catch(() => ({}));
 					pending.closest('.agent__row').remove();
 					addBubble(
 						'error',
@@ -291,15 +299,61 @@ import { GREETING } from '../lib/agent-prompt';
 					return;
 				}
 
-				pending.textContent = data.reply;
-				history.push({ role: 'assistant', content: data.reply });
+				/* NDJSON: one event per line. A network chunk can end mid-line,
+				   so keep the unfinished tail in `buffered` for the next read. */
+				const reader = response.body.getReader();
+				const decoder = new TextDecoder();
+				let buffered = '';
+
+				const handle = (line) => {
+					if (!line.trim()) return;
+					let event;
+					try {
+						event = JSON.parse(line);
+					} catch {
+						return;
+					}
+					if (event.type === 'text' && typeof event.text === 'string') {
+						reply += event.text;
+						// textContent, never innerHTML — this is model output.
+						pending.textContent = reply;
+						log.scrollTop = log.scrollHeight;
+					} else if (event.type === 'error') {
+						streamError = event.error || '';
+						finished = true;
+					} else if (event.type === 'done') {
+						finished = true;
+					}
+				};
+
+				for (;;) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					buffered += decoder.decode(value, { stream: true });
+					const lines = buffered.split('\n');
+					buffered = lines.pop();
+					lines.forEach(handle);
+				}
+				handle(buffered + decoder.decode());
+
+				// A stream that stops without `done` (a timeout, a dropped
+				// connection) is a failure too, not a finished reply.
+				if (!finished && !streamError) {
+					streamError =
+						'Something went wrong — try again, or reach Jarrett on LinkedIn.';
+				}
 			} catch {
-				pending.closest('.agent__row').remove();
-				addBubble(
-					'error',
-					"Couldn't reach the agent — check your connection, or reach Jarrett on LinkedIn.",
-				);
+				streamError =
+					"Couldn't reach the agent — check your connection, or reach Jarrett on LinkedIn.";
 			} finally {
+				log.removeAttribute('aria-busy');
+				// Keep whatever arrived; only drop the bubble if it is still "…".
+				if (reply.trim()) {
+					history.push({ role: 'assistant', content: reply });
+				} else if (pending.isConnected) {
+					pending.closest('.agent__row').remove();
+				}
+				if (streamError) addBubble('error', streamError);
 				setBusy(false);
 				if (!panel.hidden) input.focus();
 			}

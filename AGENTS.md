@@ -185,6 +185,14 @@ it runs. Its scope is contact routing only: it is explicitly forbidden from
 making claims about Jarrett's background, because a wrong claim in front of a
 recruiter is a real cost.
 
+**Replies stream.** Every check before the model call (env, rate limit, size,
+history) still answers with JSON and a real status code. Once those pass, the
+route returns NDJSON events (`text`, `done`, `error`) and the widget writes
+the reply in as it arrives. An error after streaming starts comes through as
+an `error` event, because the status is already 200 by then. Production keys
+are Secret-type and can't be pulled, so to test locally, point
+`ANTHROPIC_BASE_URL` at a mock SSE server and pass dummy keys as env vars.
+
 ## Gotchas
 
 - **Claude model is `claude-haiku-4-5`** (Jarrett's explicit cost choice). This

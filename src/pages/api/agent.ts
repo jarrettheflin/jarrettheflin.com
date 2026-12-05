@@ -177,7 +177,15 @@ export const POST: APIRoute = async ({ request, clientAddress }) => {
 		return json({ error: 'Malformed request.' }, 400);
 	}
 
-	/* Run the agent. */
+	/* Run the agent, streaming the reply.
+
+	   Everything above answers with JSON and a real status code. From here on
+	   the status is already 200, so the body is NDJSON — one event per line:
+	     {"type":"text","text":"…"}   a piece of the reply
+	     {"type":"done","sent":bool}  the reply is complete
+	     {"type":"error","error":"…"} it failed after streaming began
+	   Streaming doesn't make the model any faster; it gets the first words on
+	   screen instead of a "…" bubble for the whole generation. */
 
 	const anthropic = new Anthropic({ apiKey: anthropicKey });
 	const convo: Anthropic.MessageParam[] = messages.map((m) => ({
@@ -185,145 +193,192 @@ export const POST: APIRoute = async ({ request, clientAddress }) => {
 		content: m.content,
 	}));
 
-	let sent = false;
+	const encoder = new TextEncoder();
+	/** The in-flight model call, so a visitor who leaves can stop the spend. */
+	let active: ReturnType<typeof anthropic.messages.stream> | undefined;
+	let cancelled = false;
 
-	try {
-		for (let i = 0; i < MAX_TOOL_ITERATIONS; i++) {
-			// Haiku 4.5 parameter notes (model-tier specific — verified):
-			//  · `output_config.effort` ERRORS on this tier. Do not add it.
-			//  · `thinking: {type:'adaptive'}` is 4.6+. Omitting `thinking`
-			//    means no thinking here, which is right for a contact bot.
-			//  · Prompt caching needs a ≥4096-token prefix on Haiku 4.5; this
-			//    system prompt is far shorter, so `cache_control` would be a
-			//    silent no-op. Intentionally absent.
-			const response = await anthropic.messages.create({
-				model: AGENT_MODEL,
-				max_tokens: MAX_OUTPUT_TOKENS,
-				system: SYSTEM_PROMPT,
-				tools: [SEND_CONTACT_TOOL],
-				messages: convo,
-			});
+	const body = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			const emit = (event: Record<string, unknown>) => {
+				if (cancelled) return;
+				controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
+			};
 
-			const toolUses = response.content.filter(
-				(block): block is Anthropic.ToolUseBlock => block.type === 'tool_use',
-			);
+			let sent = false;
+			let emittedText = false;
 
-			const text = response.content
-				.filter((block): block is Anthropic.TextBlock => block.type === 'text')
-				.map((block) => block.text)
-				.join('\n')
-				.trim();
+			try {
+				for (let i = 0; i < MAX_TOOL_ITERATIONS; i++) {
+					if (cancelled) return;
 
-			if (toolUses.length === 0) {
-				return json({
-					reply: text || "Sorry — I didn't catch that. Could you rephrase?",
-					sent,
+					// Haiku 4.5 parameter notes (model-tier specific — verified):
+					//  · `output_config.effort` ERRORS on this tier. Do not add it.
+					//  · `thinking: {type:'adaptive'}` is 4.6+. Omitting `thinking`
+					//    means no thinking here, which is right for a contact bot.
+					//  · Prompt caching needs a ≥4096-token prefix on Haiku 4.5; this
+					//    system prompt is far shorter, so `cache_control` would be a
+					//    silent no-op. Intentionally absent.
+					const stream = anthropic.messages.stream({
+						model: AGENT_MODEL,
+						max_tokens: MAX_OUTPUT_TOKENS,
+						system: SYSTEM_PROMPT,
+						tools: [SEND_CONTACT_TOOL],
+						messages: convo,
+					});
+					active = stream;
+
+					// A turn after a tool call ("That's sent…") follows whatever the
+					// model said before calling it, so it gets its own paragraph.
+					let turnStarted = false;
+					stream.on('text', (delta) => {
+						if (!delta) return;
+						if (!turnStarted && emittedText) emit({ type: 'text', text: '\n\n' });
+						turnStarted = true;
+						emittedText = true;
+						emit({ type: 'text', text: delta });
+					});
+
+					const response = await stream.finalMessage();
+
+					const toolUses = response.content.filter(
+						(block): block is Anthropic.ToolUseBlock => block.type === 'tool_use',
+					);
+
+					if (toolUses.length === 0) {
+						if (!emittedText) {
+							emit({
+								type: 'text',
+								text: "Sorry — I didn't catch that. Could you rephrase?",
+							});
+						}
+						emit({ type: 'done', sent });
+						return;
+					}
+
+					// One email per request, no matter what the model asks for.
+					convo.push({ role: 'assistant', content: response.content });
+					const results: Anthropic.ToolResultBlockParam[] = [];
+
+					for (const toolUse of toolUses) {
+						if (toolUse.name !== SEND_CONTACT_TOOL.name) {
+							results.push({
+								type: 'tool_result',
+								tool_use_id: toolUse.id,
+								content: 'Unknown tool.',
+								is_error: true,
+							});
+							continue;
+						}
+						if (sent) {
+							results.push({
+								type: 'tool_result',
+								tool_use_id: toolUse.id,
+								content:
+									"A message was already sent in this conversation. Don't send another.",
+								is_error: true,
+							});
+							continue;
+						}
+
+						const input = toolUse.input as Record<string, unknown>;
+						const visitorName = clean(input.visitor_name, 120);
+						const visitorEmail = clean(input.visitor_email, 254).toLowerCase();
+						const visitorMessage = clean(input.message, MAX_CHARS_PER_MESSAGE);
+
+						if (!visitorName || !visitorMessage || !isPlausibleEmail(visitorEmail)) {
+							results.push({
+								type: 'tool_result',
+								tool_use_id: toolUse.id,
+								content:
+									"That didn't go through — the name, email, or message was missing or the email looked invalid. Ask the visitor to confirm their email address.",
+								is_error: true,
+							});
+							continue;
+						}
+
+						try {
+							const resend = new Resend(resendKey);
+							const { error } = await resend.emails.send({
+								from: `Jarrett's site agent <${fromAddress}>`,
+								to: [contactEmail],
+								replyTo: visitorEmail,
+								subject: `Website contact: ${visitorName}`,
+								text: [
+									`${visitorName} <${visitorEmail}> used the agent on jarrettheflin.com.`,
+									'',
+									visitorMessage,
+									'',
+									'— Reply directly to this email to reach them.',
+								].join('\n'),
+								html: `<p><strong>${escapeHtml(visitorName)}</strong> &lt;${escapeHtml(
+									visitorEmail,
+								)}&gt; used the agent on jarrettheflin.com.</p><p style="white-space:pre-wrap">${escapeHtml(
+									visitorMessage,
+								)}</p><p style="color:#666">Reply directly to this email to reach them.</p>`,
+							});
+
+							if (error) throw new Error(error.message ?? 'Resend rejected the send');
+
+							sent = true;
+							results.push({
+								type: 'tool_result',
+								tool_use_id: toolUse.id,
+								content: 'Sent. Confirm to the visitor in one short sentence.',
+							});
+						} catch (cause) {
+							console.error('agent: email send failed', cause);
+							results.push({
+								type: 'tool_result',
+								tool_use_id: toolUse.id,
+								content:
+									"The email failed to send. Apologise briefly and suggest they reach Jarrett on LinkedIn instead. Don't retry.",
+								is_error: true,
+							});
+						}
+					}
+
+					convo.push({ role: 'user', content: results });
+				}
+
+				// Ran out of iterations — report what actually happened rather than
+				// implying the message went through.
+				emit({
+					type: 'text',
+					text:
+						(emittedText ? '\n\n' : '') +
+						(sent
+							? "That's sent — Jarrett will get back to you by email."
+							: 'Sorry, I got stuck there. Could you try again?'),
 				});
+				emit({ type: 'done', sent });
+			} catch (cause) {
+				if (cancelled) return;
+				console.error('agent: request failed', cause);
+				emit({
+					type: 'error',
+					error:
+						'Something went wrong on my end. Try again, or reach Jarrett on LinkedIn.',
+				});
+			} finally {
+				if (!cancelled) controller.close();
 			}
+		},
+		cancel() {
+			// The visitor closed the panel or the tab mid-reply: stop generating
+			// tokens nobody will read.
+			cancelled = true;
+			active?.abort();
+		},
+	});
 
-			// One email per request, no matter what the model asks for.
-			convo.push({ role: 'assistant', content: response.content });
-			const results: Anthropic.ToolResultBlockParam[] = [];
-
-			for (const toolUse of toolUses) {
-				if (toolUse.name !== SEND_CONTACT_TOOL.name) {
-					results.push({
-						type: 'tool_result',
-						tool_use_id: toolUse.id,
-						content: 'Unknown tool.',
-						is_error: true,
-					});
-					continue;
-				}
-				if (sent) {
-					results.push({
-						type: 'tool_result',
-						tool_use_id: toolUse.id,
-						content:
-							"A message was already sent in this conversation. Don't send another.",
-						is_error: true,
-					});
-					continue;
-				}
-
-				const input = toolUse.input as Record<string, unknown>;
-				const visitorName = clean(input.visitor_name, 120);
-				const visitorEmail = clean(input.visitor_email, 254).toLowerCase();
-				const visitorMessage = clean(input.message, MAX_CHARS_PER_MESSAGE);
-
-				if (!visitorName || !visitorMessage || !isPlausibleEmail(visitorEmail)) {
-					results.push({
-						type: 'tool_result',
-						tool_use_id: toolUse.id,
-						content:
-							"That didn't go through — the name, email, or message was missing or the email looked invalid. Ask the visitor to confirm their email address.",
-						is_error: true,
-					});
-					continue;
-				}
-
-				try {
-					const resend = new Resend(resendKey);
-					const { error } = await resend.emails.send({
-						from: `Jarrett's site agent <${fromAddress}>`,
-						to: [contactEmail],
-						replyTo: visitorEmail,
-						subject: `Website contact: ${visitorName}`,
-						text: [
-							`${visitorName} <${visitorEmail}> used the agent on jarrettheflin.com.`,
-							'',
-							visitorMessage,
-							'',
-							'— Reply directly to this email to reach them.',
-						].join('\n'),
-						html: `<p><strong>${escapeHtml(visitorName)}</strong> &lt;${escapeHtml(
-							visitorEmail,
-						)}&gt; used the agent on jarrettheflin.com.</p><p style="white-space:pre-wrap">${escapeHtml(
-							visitorMessage,
-						)}</p><p style="color:#666">Reply directly to this email to reach them.</p>`,
-					});
-
-					if (error) throw new Error(error.message ?? 'Resend rejected the send');
-
-					sent = true;
-					results.push({
-						type: 'tool_result',
-						tool_use_id: toolUse.id,
-						content: 'Sent. Confirm to the visitor in one short sentence.',
-					});
-				} catch (cause) {
-					console.error('agent: email send failed', cause);
-					results.push({
-						type: 'tool_result',
-						tool_use_id: toolUse.id,
-						content:
-							"The email failed to send. Apologise briefly and suggest they reach Jarrett on LinkedIn instead. Don't retry.",
-						is_error: true,
-					});
-				}
-			}
-
-			convo.push({ role: 'user', content: results });
-		}
-
-		// Ran out of iterations — report what actually happened rather than
-		// implying the message went through.
-		return json({
-			reply: sent
-				? "That's sent — Jarrett will get back to you by email."
-				: "Sorry, I got stuck there. Could you try again?",
-			sent,
-		});
-	} catch (cause) {
-		console.error('agent: request failed', cause);
-		return json(
-			{
-				error:
-					'Something went wrong on my end. Try again, or reach Jarrett on LinkedIn.',
-			},
-			502,
-		);
-	}
+	return new Response(body, {
+		headers: {
+			'content-type': 'application/x-ndjson; charset=utf-8',
+			// Nothing here should ever be cached by a CDN or browser.
+			'cache-control': 'no-store',
+		},
+	});
 };
 
 /** Anything other than POST is a mistake; say so cheaply. */
